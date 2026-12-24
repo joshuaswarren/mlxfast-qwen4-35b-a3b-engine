@@ -97,7 +97,42 @@ enum Qwen4ExpGDNDeferred {
 
 	/// Maximum cumulative previous accepted steps replayed in registers inside
 	/// `stepWithPrevReplay` before materializing a standalone `fold` flush.
-	static let maxFusedReplayKeep = 6
+	///
+	/// The fused replay trades the standalone fold's DRAM round trip (a 2 MiB
+	/// fp32 state read plus a 2 MiB write a layer, about 120 MiB across the 30
+	/// recurrence layers) for `PREV_KEEP` serial register steps (tape reads and
+	/// `simd_sum` barriers) on the next round's first step. Where that trade
+	/// pays is a per-silicon question, so the bound is a knob:
+	/// `DARKBLOOM_QWEN4_GDN_MAX_FUSED_REPLAY` overrides the shipped default
+	/// (6). The load-time self-check covers every keep the bound names, and an
+	/// ordinary mismatch at any of them drops the whole deferred path back to
+	/// the stacked verify, so widening the knob can change speed, never bits.
+	/// A larger bound also grows the row probe and the self-check linearly, and
+	/// `keepScalars` holds one scalar per keep.
+	static let thresholdKey = "DARKBLOOM_QWEN4_GDN_MAX_FUSED_REPLAY"
+
+	/// Shipped default: the measured breakeven on the reference box.
+	static let defaultFusedReplayKeep = 6
+
+	/// The replay loop itself is correct for any keep (`PREV_KEEP` is a runtime
+	/// scalar), but the bound stops here so a fat-fingered override cannot turn
+	/// the load-time checks into minutes. Zero means "never fuse" and stays the
+	/// job of the kill switches, so 0 falls back to the default instead.
+	static let hardCapFusedReplayKeep = 32
+
+	/// Pure parse for the bound, so tests can pin it without a Metal device.
+	static func fusedReplayKeepLimitValue(_ raw: String?) -> Int {
+		guard let trimmed = raw?.trimmingCharacters(in: .whitespaces), !trimmed.isEmpty,
+			let value = Int(trimmed), value > 0
+		else { return defaultFusedReplayKeep }
+		return min(max(value, 1), hardCapFusedReplayKeep)
+	}
+
+	static func fusedReplayKeepLimit(_ env: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
+		fusedReplayKeepLimitValue(env[thresholdKey])
+	}
+
+	static let maxFusedReplayKeep = fusedReplayKeepLimit()
 
 	// MARK: keep-1 prefix carry (`Qwen4ExpGDNPackedWindow.keepOneEnabled`)
 
