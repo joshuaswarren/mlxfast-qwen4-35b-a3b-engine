@@ -6,11 +6,12 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-26
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
+        image: [macos-26, xcode-27]
         worker: [base, change]
     steps:
       - uses: actions/checkout@v4
@@ -20,57 +21,42 @@ jobs:
         run: |
           sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu
           xcodebuild -version; swift --version
-          system_profiler SPDisplaysDataType | head -20
           git log --oneline -3
       - name: Put the base worker under the new tests
         if: matrix.worker == 'base'
         run: |
           git checkout d81696c17187e632e53166d27ad1754145d198bb -- Vendor/mlx-swift-lm/Libraries/MLXRunners/BenchWorker.swift
           git diff --cached --stat
-      - name: Show drain times
-        run: |
-          python3 - <<'PY'
-          p = "Vendor/mlx-swift-lm/Tests/MLXLMTests/CBv2SchedulerLoopTests.swift"
-          s = open(p).read()
-          a = '        XCTAssertLessThan(released, limit / 2, "the cancelled row does not")\n'
-          assert s.count(a) == 1
-          s = s.replace(a, a + '        print("DRAIN held=\\(held) released=\\(released)")\n')
-          open(p, "w").write(s)
-          PY
-      - name: Leave out the one test file main does not compile under Swift 6.3.3
-        run: rm Vendor/mlx-swift-lm/Tests/MLXLMServerTests/Unit/Runtime/ChatFinishPathFuzzTests.swift
+      - name: Keep only the test groups this branch needs
+        working-directory: Vendor/mlx-swift-lm
+        run: python3 ../../.github/trim_tests.py
       - name: Build the Metal library
         run: |
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           xcrun metal --version
-          MLXFAST_MLX_METALLIB="$PWD/mlx.metallib" tools/build-mlx-metallib.sh 2>&1 | tail -15
+          MLXFAST_MLX_METALLIB="$PWD/mlx.metallib" tools/build-mlx-metallib.sh > metallib.log 2>&1 || { tail -40 metallib.log; exit 1; }
           ls -la mlx.metallib
       - name: Build tests
         working-directory: Vendor/mlx-swift-lm
         run: |
-          set -o pipefail
-          swift build --build-tests 2>&1 | tail -60
-      - name: Put the Metal library beside the test bundle
-        working-directory: Vendor/mlx-swift-lm
-        run: |
+          swift build --build-tests > ../../build.log 2>&1 || { grep -n -A6 'error:' ../../build.log | head -150; tail -15 ../../build.log; exit 1; }
+          tail -3 ../../build.log
           bin="$(swift build --show-bin-path)"
           cp ../../mlx.metallib "$bin/"
           for b in "$bin"/*.xctest; do cp ../../mlx.metallib "$b/Contents/MacOS/"; echo "$b"; done
       - name: Runner tests
-        id: runners
-        if: always()
         working-directory: Vendor/mlx-swift-lm
         run: |
           set -o pipefail
-          swift test --skip-build --filter MLXRunnersTests 2>&1 | tee ../../runners.log | tail -150
+          swift test --skip-build --filter MLXRunnersTests 2>&1 | tee ../../runners.log | grep -v -E 'started\.|passed after' | tail -120
       - name: Engine drain tests
-        if: always()
+        if: ${{ !cancelled() }}
         working-directory: Vendor/mlx-swift-lm
         run: |
           set -o pipefail
-          swift test --skip-build --filter 'CBv2SchedulerLoopTests' 2>&1 | tee ../../engine.log | tail -120
+          swift test --skip-build --filter EngineDrainTests 2>&1 | tee ../../engine.log | tail -140
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: logs-${{ matrix.worker }}
+          name: logs-${{ matrix.image }}-${{ matrix.worker }}
           path: "*.log"
