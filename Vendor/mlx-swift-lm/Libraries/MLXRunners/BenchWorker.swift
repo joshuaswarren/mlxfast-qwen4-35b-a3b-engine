@@ -671,7 +671,7 @@ public final class BenchWorkerServer: @unchecked Sendable {
         // without `phase_diagnostics` would otherwise leave the loop running
         // under a process that is already exiting.
         if let session = freeRun {
-            await shutDownAndQuiesce(session.engine)
+            await shutDownAndQuiesce(session.engine, cancelling: session.rows)
             releaseSessions()
         }
         // Every reply is written. If a drain timed out, a queue may still be
@@ -932,6 +932,8 @@ public final class BenchWorkerServer: @unchecked Sendable {
         /// Request id -> cohort slot, in SLOT ORDER. The journal names rows
         /// by request id; the wire names them by slot.
         let slotForRequestID: [UInt64: Int]
+        /// Every request this session submitted, in slot order.
+        var rows: [CBv2RequestID] { slotForRequestID.keys.sorted().map { CBv2RequestID($0) } }
         /// Position in the journal's own numbering (see `RunnerRoundJournal`):
         /// the sequence number of the next record this session has not yet
         /// stated. Taken BEFORE the seed forward is submitted, so a round that
@@ -1066,7 +1068,11 @@ public final class BenchWorkerServer: @unchecked Sendable {
             self.freeRun = session
             seedTokens = tokens
         } catch {
-            await shutDownAndQuiesce(engine)
+            // A row this begin never submitted is unknown to the engine, and
+            // cancelling an unknown row does nothing.
+            await shutDownAndQuiesce(
+                engine,
+                cancelling: (0 ..< batch).map { CBv2RequestID(UInt64($0 + 1)) })
             throw error
         }
 
@@ -1377,10 +1383,20 @@ public final class BenchWorkerServer: @unchecked Sendable {
     /// returns only once the loop is quiet. Without it the process ends with a
     /// thread still inside the runtime and dies in its teardown.
     ///
+    /// `rows` are cancelled first. A drain lets running rows finish, and a
+    /// free-run row is submitted with room for `maxDecodeTokens` because the
+    /// window's length is not known yet. Once the window has its tokens nobody
+    /// reads that row again, so the engine pauses it when its event buffer is
+    /// full. A paused row never finishes, and the drain would sit in the
+    /// watchdog's whole limit.
+    ///
     /// Each call is timed. A drain that runs into the loop's own watchdog
     /// returned with its queue possibly still inside the runtime, so the
     /// worker records that it never proved the engine quiet.
-    private func shutDownAndQuiesce(_ engine: any CBv2Engine) async {
+    private func shutDownAndQuiesce(
+        _ engine: any CBv2Engine, cancelling rows: [CBv2RequestID] = []
+    ) async {
+        for row in rows { engine.cancel(row) }
         for _ in 0 ..< 2 {
             let started = ContinuousClock.now
             await engine.shutdown()
@@ -1420,7 +1436,7 @@ public final class BenchWorkerServer: @unchecked Sendable {
     /// ``drainSettleAttempts`` drains, and stops at the first zero read.
     private func releaseSessionsAndSettle() async -> Int? {
         if let session = freeRun {
-            await shutDownAndQuiesce(session.engine)
+            await shutDownAndQuiesce(session.engine, cancelling: session.rows)
         }
         releaseSessions()
         var cache: Int?

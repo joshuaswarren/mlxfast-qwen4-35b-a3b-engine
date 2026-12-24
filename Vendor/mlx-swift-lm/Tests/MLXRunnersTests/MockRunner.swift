@@ -161,12 +161,21 @@ final class MockEngine:
     /// Thrown from `submit` when set, so a test can drive a worker error path.
     var submitFailure: Error?
 
+    /// How long a drain waits when a submitted row was never cancelled. It
+    /// models the loop: a row nobody reads is paused and cannot finish, so only
+    /// the drain watchdog ends the wait.
+    var liveRowDrainDelay: Duration?
+
+    /// Rows submitted and not cancelled yet.
+    private var liveRows: Set<CBv2RequestID> = []
+
     init(script: MockRoundScript?) {
         self.script = script
     }
 
     func submit(_ request: CBv2Request) throws -> AsyncStream<CBv2Event> {
         if let submitFailure { throw submitFailure }
+        lock.withLock { _ = liveRows.insert(request.id) }
         let start = MockTokens.freeRunStart(request.promptTokens)
         let maxTokens = request.maxTokens
         let deltaWidth = max(1, script?.deltaWidth ?? 1)
@@ -188,7 +197,9 @@ final class MockEngine:
         }
     }
 
-    func cancel(_ id: CBv2RequestID) {}
+    func cancel(_ id: CBv2RequestID) {
+        lock.withLock { _ = liveRows.remove(id) }
+    }
 
     func capacity() -> CBv2CapacitySnapshot {
         CBv2CapacitySnapshot(
@@ -205,6 +216,9 @@ final class MockEngine:
     func shutdown() async {
         let call = recordShutdown()
         if let delay = shutdownDelay { try? await Task.sleep(for: delay) }
+        if let delay = liveRowDrainDelay, lock.withLock({ !liveRows.isEmpty }) {
+            try? await Task.sleep(for: delay)
+        }
         if call == 1 {
             // The first drain is accepted while the loop's own work runs on:
             // the successor is queued, not awaited.
@@ -342,6 +356,7 @@ final class MockRunner: Runner, @unchecked Sendable {
     /// Passed to every engine this runner builds: see `MockEngine`.
     var successor: (@Sendable () -> Void)?
     var shutdownDelay: Duration?
+    var liveRowDrainDelay: Duration?
     var submitFailure: Error?
 
     init(script: MockRoundScript? = .fixtureWindow) {
@@ -372,6 +387,7 @@ final class MockRunner: Runner, @unchecked Sendable {
         let engine = MockEngine(script: build.decoder == .serial ? nil : script)
         engine.queuedSuccessor = successor
         engine.shutdownDelay = shutdownDelay
+        engine.liveRowDrainDelay = liveRowDrainDelay
         engine.submitFailure = submitFailure
         onEngine?(engine)
         return engine
@@ -407,6 +423,11 @@ final class CohortMockRunner: Runner, @unchecked Sendable {
 
     init(script: MockRoundScript?) {
         self.inner = MockRunner(script: script)
+    }
+
+    /// The cohort manifest over a runner the test already set up.
+    init(over inner: MockRunner) {
+        self.inner = inner
     }
 
     var servingModel: any LanguageModel { inner.servingModel }

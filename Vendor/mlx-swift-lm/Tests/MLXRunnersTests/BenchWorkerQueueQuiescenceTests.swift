@@ -87,11 +87,12 @@ struct BenchWorkerQueueQuiescenceTests {
         runner: MockRunner,
         transport: ScriptedTransport,
         probe: EngineProbe,
-        shutdownTimeout: TimeInterval = CBv2EngineLoopConfig().shutdownTimeout
+        shutdownTimeout: TimeInterval = CBv2EngineLoopConfig().shutdownTimeout,
+        cohort: Bool = false
     ) -> BenchWorkerServer {
         runner.onEngine = { probe.record($0) }
         return BenchWorkerServer(
-            runner: runner,
+            runner: cohort ? CohortMockRunner(over: runner) : runner,
             transport: transport,
             trusted: false,
             speculative: true,
@@ -214,6 +215,56 @@ struct BenchWorkerQueueQuiescenceTests {
         #expect(
             atExit.codes == [31],
             "three lines written and one flush before the process ends: 3 * 10 + 1")
+    }
+
+    // MARK: Rows nobody reads
+
+    /// The rows of a free-run window are still open when the phase closes: they
+    /// were submitted with room for `maxDecodeTokens`. The engine here holds its
+    /// drain past the limit while any of them is live.
+    @Test("a phase close cancels the window's rows before it drains", arguments: [1, 2])
+    func phaseCloseCancelsRows(batch: Int) async throws {
+        let probe = EngineProbe()
+        let runner = MockRunner()
+        runner.liveRowDrainDelay = .seconds(2)
+        let seeds = Array(repeating: "[51,52,53]", count: batch).joined(separator: ",")
+        let transport = ScriptedTransport(lines: [
+            "{\"id\":1,\"kind\":\"free_decode_begin\",\"batch_size\":\(batch),"
+                + "\"seed_tokens_by_stream\":[\(seeds)]}",
+            "{\"id\":2,\"kind\":\"phase_diagnostics\"}",
+        ])
+        let server = makeServer(
+            runner: runner, transport: transport, probe: probe, shutdownTimeout: 1,
+            cohort: batch > 1)
+        let exits = CodeBox()
+        server.endProcessWithoutTeardown = { exits.append($0) }
+
+        await server.run()
+        let begin = try JSONDecoder().decode(
+            WorkerResponse.self, from: Data(transport.written[1].utf8))
+        #expect(begin.ok, "the window opened, so there are rows to cancel")
+        #expect(probe.shutdowns == 2)
+        #expect(server.processEnd == .normal, "no row held the drain to its limit")
+        #expect(exits.codes.isEmpty)
+    }
+
+    @Test("end of input cancels the window's rows before it drains")
+    func endOfInputCancelsRows() async {
+        let probe = EngineProbe()
+        let runner = MockRunner()
+        runner.liveRowDrainDelay = .seconds(2)
+        let transport = ScriptedTransport(lines: [
+            "{\"id\":1,\"kind\":\"free_decode_begin\",\"seed_tokens\":[51,52,53]}"
+        ])
+        let server = makeServer(
+            runner: runner, transport: transport, probe: probe, shutdownTimeout: 1)
+        let exits = CodeBox()
+        server.endProcessWithoutTeardown = { exits.append($0) }
+
+        await server.run()
+        #expect(probe.shutdowns == 2)
+        #expect(server.processEnd == .normal, "no row held the drain to its limit")
+        #expect(exits.codes.isEmpty)
     }
 
     @Test("a quiet drain keeps the normal exit")

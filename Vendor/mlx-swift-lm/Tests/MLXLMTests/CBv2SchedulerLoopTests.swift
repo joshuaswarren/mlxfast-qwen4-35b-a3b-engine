@@ -1067,6 +1067,36 @@ final class CBv2SchedulerLoopTests: XCTestCase {
         XCTAssertTrue(message.contains("shutdown"), message)
     }
 
+    /// A row nobody reads is paused when its event buffer is full, and a paused
+    /// row cannot finish. `shutdown()` therefore runs to its limit unless the
+    /// owner cancels the row first.
+    func testCancellingAnUnreadRowReleasesTheDrain() async throws {
+        let limit = 3.0
+        func drainSeconds(cancelFirst: Bool) async throws -> TimeInterval {
+            let harness = CBv2SchedHarness(
+                loopConfig: CBv2EngineLoopConfig(
+                    eventBufferCapacity: 4, shutdownTimeout: limit))
+            let request = CBv2SchedFixtures.request(prompt: [1], maxTokens: 4096)
+            let stream = try harness.engine.submit(request)
+            let paused = await cbv2SchedWait {
+                harness.engine.loopForTesting.pausedIDsSnapshot() == [request.id]
+            }
+            XCTAssertTrue(paused, "an unread row must be paused")
+
+            if cancelFirst { harness.engine.cancel(request.id) }
+            let started = Date()
+            await harness.engine.shutdown()
+            let elapsed = Date().timeIntervalSince(started)
+            withExtendedLifetime(stream) {}
+            return elapsed
+        }
+
+        let held = try await drainSeconds(cancelFirst: false)
+        XCTAssertGreaterThanOrEqual(held, limit, "the unread row holds the drain")
+        let released = try await drainSeconds(cancelFirst: true)
+        XCTAssertLessThan(released, limit / 2, "the cancelled row does not")
+    }
+
     // MARK: Duplicate request ids at the engine surface (PR#62 review)
 
     /// A second `submit` reusing a still-live id must throw WITHOUT touching
