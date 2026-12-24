@@ -1,0 +1,69 @@
+name: teardown-ci
+on:
+  push:
+    branches: [ci/teardown]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [base, change]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Machine
+        run: |
+          sw_vers; uname -a; sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu
+          xcodebuild -version; swift --version
+          system_profiler SPDisplaysDataType | head -20
+          git log --oneline -3
+      - name: Put the base worker under the new tests
+        if: matrix.worker == 'base'
+        run: |
+          git checkout d81696c17187e632e53166d27ad1754145d198bb -- Vendor/mlx-swift-lm/Libraries/MLXRunners/BenchWorker.swift
+          git diff --cached --stat
+      - name: Show drain times
+        run: |
+          python3 - <<'PY'
+          p = "Vendor/mlx-swift-lm/Tests/MLXLMTests/CBv2SchedulerLoopTests.swift"
+          s = open(p).read()
+          a = '        XCTAssertLessThan(released, limit / 2, "the cancelled row does not")\n'
+          assert s.count(a) == 1
+          s = s.replace(a, a + '        print("DRAIN held=\\(held) released=\\(released)")\n')
+          open(p, "w").write(s)
+          PY
+      - name: Build tests
+        working-directory: Vendor/mlx-swift-lm
+        run: |
+          set -o pipefail
+          swift build --build-tests 2>&1 | tail -60
+      - name: Metal library for swift test
+        working-directory: Vendor/mlx-swift-lm
+        continue-on-error: true
+        run: |
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          find .build -name '*.metallib' | head
+          find .build -maxdepth 4 -name '*.xctest' | head
+      - name: Runner tests
+        id: runners
+        if: always()
+        working-directory: Vendor/mlx-swift-lm
+        run: |
+          set -o pipefail
+          swift test --skip-build --filter MLXRunnersTests 2>&1 | tee ../../runners.log | tail -150
+      - name: Engine drain tests
+        if: always()
+        working-directory: Vendor/mlx-swift-lm
+        run: |
+          set -o pipefail
+          swift test --skip-build --filter 'CBv2SchedulerLoopTests' 2>&1 | tee ../../engine.log | tail -120
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ matrix.worker }}
+          path: "*.log"
